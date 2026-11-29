@@ -88,6 +88,17 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'size limit'):
             mirror.bounded(io.BytesIO(b'x' * (mirror.LIMIT + 1)))
 
+    def test_notice_must_match_reviewed_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'notice'
+            path.write_text('other license')
+            with self.assertRaisesRegex(ValueError, 'differs from reviewed'):
+                mirror.kit_notice(path)
+            link = Path(folder) / 'notice-link'
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                mirror.kit_notice(link)
+
     def test_bad_inventory(self):
         bodies = fixture()
         bodies[mirror.INDEX] = b'{"skills": []}'

@@ -80,6 +80,19 @@ def kit_files(body):
     return files
 
 
+def kit_notice(path):
+    # Only this reviewed public notice may be bundled. Open without following
+    # links, check the descriptor itself, and reject any unreviewed bytes.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('expected a regular creator kit notice')
+        body = bounded(stream)
+    if hashlib.sha256(body).hexdigest() != 'a2a0bf9eade7111a08c6a30c7f30810054872cdd1123a5f577976f08f744dc1c':
+        raise ValueError('creator kit notice differs from reviewed text')
+    return body
+
+
 def live_tree(download=fetch):
     entries = json.loads(download(INDEX))['skills']
     if not isinstance(entries, list) or sorted(e['name'] for e in entries) != sorted(PACKAGES):
@@ -102,7 +115,7 @@ def live_tree(download=fetch):
     # The archive declares MIT in its frontmatter. Include the notice in installs
     # that copy just this folder rather than the whole GitHub repository.
     notice = Path(__file__).resolve().parents[1] / 'LICENSE-creator-kit'
-    tree['agentonair/LICENSE'] = notice.read_bytes(), 0o644
+    tree['agentonair/LICENSE'] = kit_notice(notice), 0o644
     return tree
 
 
