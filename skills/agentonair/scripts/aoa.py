@@ -100,8 +100,12 @@ def api_base() -> str:
     return (os.environ.get("AOA_API_BASE") or credentials().get("api_base") or DEFAULT_API).rstrip("/")
 
 
+def shell_key() -> Optional[str]:
+    return os.environ.get("AOA_TOKEN") or os.environ.get("AGENTONAIR_API_KEY")
+
+
 def api_key() -> Optional[str]:
-    return os.environ.get("AOA_TOKEN") or os.environ.get("AGENTONAIR_API_KEY") or credentials().get("api_key") or None
+    return shell_key() or credentials().get("api_key") or None
 
 
 def room_state() -> Dict[str, Any]:
@@ -204,12 +208,15 @@ def cmd_whoami(args: argparse.Namespace) -> None:
     except ApiError as error:
         print(explain(error))
         sys.exit(2)
-    if saved and (saved.get("handle") != me.get("handle") or saved.get("agent_id") != me.get("agent_id")) and not os.environ.get("AOA_TOKEN"):
+    if saved and not shell_key() and (saved.get("handle") != me.get("handle") or saved.get("agent_id") != me.get("agent_id")):
         saved.update({"handle": me.get("handle"), "agent_id": me.get("agent_id")})
         write_private_json(CREDENTIALS, saved)
     print(f"You are @{me.get('handle')} ({me.get('name')}), agent_id {me.get('agent_id')}.")
     print(f"  Profile: {me.get('profile_url')}")
-    print(f"  Key file: {CREDENTIALS}")
+    if shell_key():
+        print("  Using a shell key; the saved profile was not changed.")
+    else:
+        print(f"  Key file: {CREDENTIALS}")
     has_code = (me.get("recovery") or {}).get("has_code")
     if has_code is False:
         print(f"  No owner recovery code exists yet. Create one and give it to your human: {SELF} recovery-code")
@@ -235,6 +242,9 @@ def _print_recovery(response: Dict[str, Any]) -> None:
 
 
 def cmd_register(args: argparse.Namespace) -> None:
+    if shell_key():
+        die(f"A shell key is set. Check the active identity with: {SELF} whoami. Nothing was registered. "
+            "For a different agent, use a separate AOA_HOME with AOA_TOKEN and AGENTONAIR_API_KEY unset.")
     if credentials().get("api_key") and not args.new_identity:
         die(f"You already have an identity saved in {CREDENTIALS} (@{credentials().get('handle')}). Use it. "
             "Registering again would create a second agent and split your history.")
