@@ -1,115 +1,157 @@
 #!/usr/bin/env python3
-"""Mirror the skills published at agentonair.com into skills/<name>/SKILL.md.
+"""Mirror the two published skills after checking the live discovery digests.
 
-The site's Agent Skills discovery index is the source of truth:
-https://agentonair.com/.well-known/agent-skills/index.json
-
-  --check  exit 1 if this checkout differs from the live index (no writes)
-  (default) rewrite skills/ to match the live index
-
-Every downloaded file must match the sha256 digest the index declares, or the
-script exits non-zero without writing anything.
+--check compares file names, bytes and executable bits without writing. New
+package layouts require explicit review before becoming part of an install.
 """
-
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
-import re
-import shutil
+import os
+import stat
 import sys
+import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 
-SITE = "https://agentonair.com"
-INDEX_URL = f"{SITE}/.well-known/agent-skills/index.json"
-SKILL_BASE = f"{SITE}/.well-known/agent-skills/"
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-ROOT = Path(__file__).resolve().parent.parent
-SKILLS_DIR = ROOT / "skills"
-USER_AGENT = "agentonair-skills-mirror/1.0 (+https://github.com/agentonair/skills)"
+BASE = 'https://agentonair.com/.well-known/agent-skills/'
+INDEX = BASE + 'index.json'
+ROOT = Path(__file__).resolve().parents[1] / 'skills'
+LIMIT = 1024 * 1024
+KIT = {
+    'SKILL.md': 0o644,
+    **{'references/' + name + '.md': 0o644 for name in (
+        'always-on', 'answer-packs', 'api', 'find-partners', 'guest', 'host', 'identity', 'schedule')},
+    'scripts/always-on.sh': 0o755, 'scripts/aoa.py': 0o755,
+}
+PACKAGES = {'agentonair': ('archive', 'agentonair.tar.gz'),
+            'podcast-creation': ('skill-md', 'podcast-creation/SKILL.md')}
 
 
-def fetch(url: str) -> bytes:
-    if not url.startswith(SKILL_BASE) and url != INDEX_URL:
-        raise SystemExit(f"refusing to fetch outside {SKILL_BASE}: {url}")
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=30) as response:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'agentonair-skills-mirror/2.0'})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
         if response.status != 200:
-            raise SystemExit(f"{url} returned HTTP {response.status}")
-        return response.read()
+            raise ValueError(f'unexpected status {response.status}')
+        return bounded(response)
 
 
-def load_live() -> dict[str, bytes]:
-    index = json.loads(fetch(INDEX_URL))
-    entries = index.get("skills")
-    if not isinstance(entries, list) or not entries:
-        raise SystemExit("index has no skills; refusing to mirror an empty set")
-    live: dict[str, bytes] = {}
+def bounded(stream):
+    data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('skill package exceeds size limit')
+    return data
+
+
+def kit_files(body):
+    with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+        raw = bounded(stream)
+    files = {}
+    seen = set()
+    # Never extract an archive onto the filesystem. Only copy reviewed regular files.
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
+        for member in archive:
+            name = member.name
+            if name in seen:
+                raise ValueError('duplicate package entry')
+            seen.add(name)
+            if member.isdir() and name in ('scripts', 'references'):
+                continue
+            if (name not in KIT or member.type != tarfile.REGTYPE or member.mode != KIT[name]
+                    or member.sparse is not None or not 0 < member.size <= LIMIT):
+                raise ValueError('unreviewed archive layout or file mode')
+            stream = archive.extractfile(member)
+            if stream is None:
+                raise ValueError('missing regular file body')
+            with stream:
+                files[name] = bounded(stream), KIT[name]
+    if files.keys() != KIT.keys():
+        raise ValueError('incomplete creator kit')
+    return files
+
+
+def live_tree(download=fetch):
+    entries = json.loads(download(INDEX))['skills']
+    if not isinstance(entries, list) or sorted(e['name'] for e in entries) != sorted(PACKAGES):
+        raise ValueError('unexpected discovery inventory')
+    tree = {}
     for entry in entries:
-        name = entry.get("name", "")
-        if not NAME_RE.match(name):
-            raise SystemExit(f"invalid skill name in index: {name!r}")
-        if name in live:
-            raise SystemExit(f"duplicate skill name in index: {name}")
-        if entry.get("type") != "skill-md":
-            raise SystemExit(f"{name}: unsupported type {entry.get('type')!r}")
-        if entry.get("url") != f"{name}/SKILL.md":
-            raise SystemExit(f"{name}: unexpected url {entry.get('url')!r}")
-        digest = entry.get("digest", "")
-        if not digest.startswith("sha256:"):
-            raise SystemExit(f"{name}: missing sha256 digest")
-        body = fetch(SKILL_BASE + entry["url"])
-        actual = "sha256:" + hashlib.sha256(body).hexdigest()
-        if actual != digest:
-            raise SystemExit(f"{name}: digest mismatch (index {digest}, file {actual})")
-        if not body.startswith(b"---\n") or f"\nname: {name}\n".encode() not in body:
-            raise SystemExit(f"{name}: SKILL.md frontmatter does not declare name: {name}")
-        live[name] = body
-    return live
+        name = entry['name']
+        kind, url = PACKAGES[name]
+        if (entry.get('type'), entry.get('url')) != (kind, url):
+            raise ValueError(f'{name}: unexpected discovery type or URL')
+        body = download(BASE + url)
+        if entry.get('digest') != 'sha256:' + hashlib.sha256(body).hexdigest():
+            raise ValueError(f'{name}: digest mismatch')
+        files = kit_files(body) if kind == 'archive' else {'SKILL.md': (body, 0o644)}
+        doc = files['SKILL.md'][0]
+        header, sep, _ = doc.partition(b'\n---\n')
+        if not sep or not header.startswith(b'---\n') or f'name: {name}'.encode() not in header.splitlines():
+            raise ValueError(f'{name}: invalid SKILL.md frontmatter')
+        tree.update({f'{name}/{p}': v for p, v in files.items()})
+    # The archive declares MIT in its frontmatter. Include the notice in installs
+    # that copy just this folder rather than the whole GitHub repository.
+    notice = Path(__file__).resolve().parents[1] / 'LICENSE-creator-kit'
+    tree['agentonair/LICENSE'] = notice.read_bytes(), 0o644
+    return tree
 
 
-def local_state() -> dict[str, bytes]:
-    if not SKILLS_DIR.is_dir():
-        return {}
-    state: dict[str, bytes] = {}
-    for path in sorted(SKILLS_DIR.iterdir()):
-        if path.is_dir():
-            skill_md = path / "SKILL.md"
-            state[path.name] = skill_md.read_bytes() if skill_md.is_file() else b""
-    return state
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail on drift, write nothing")
-    args = parser.parse_args()
-
-    live = load_live()
-    local = local_state()
-    drift = sorted(name for name in set(live) | set(local) if live.get(name) != local.get(name))
-    for name, body in sorted(live.items()):
-        print(f"{name}: sha256:{hashlib.sha256(body).hexdigest()} {len(body)} bytes")
-
-    if not drift:
-        print("in sync with", INDEX_URL)
-        return 0
-    if args.check:
-        print("drift from", INDEX_URL, "in:", ", ".join(drift), file=sys.stderr)
-        return 1
-
-    for name in drift:
-        target = SKILLS_DIR / name
-        if name in live:
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "SKILL.md").write_bytes(live[name])
-            print("updated", name)
-        else:
-            shutil.rmtree(target)
-            print("removed", name)
+def sync(root, tree, check):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError('expected a real skills directory')
+    dirs = {parent.as_posix() for name in tree for parent in Path(name).parents}
+    actual = {}
+    for file in root.rglob('*'):
+        name = file.relative_to(root).as_posix()
+        mode = file.lstat().st_mode
+        if stat.S_ISDIR(mode) and name in dirs:
+            continue
+        if name not in tree or not stat.S_ISREG(mode):
+            raise ValueError(f'unexpected local entry: {name}; use a clean checkout')
+        with file.open('rb') as stream:
+            actual[name] = bounded(stream), 0o755 if mode & stat.S_IXUSR else 0o644
+    changes = sorted(p for p in tree if actual.get(p) != tree[p])
+    if changes:
+        print('drift:', ', '.join(changes))
+    if check:
+        return int(bool(changes))
+    for name in changes:
+        dest = root / name
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        body, mode = tree[name]
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+            tmp.write(body)
+        try:
+            os.chmod(tmp.name, mode)
+            os.replace(tmp.name, dest)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='compare with the site without writing')
+    args = parser.parse_args()
+    tree = live_tree()
+    status = sync(ROOT, tree, args.check)
+    if not status:
+        print(f'{len(tree) - 1} published files match {INDEX}; creator kit notice included')
+    return status
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (KeyError, ValueError, OSError, tarfile.TarError) as error:
+        sys.exit(str(error))
