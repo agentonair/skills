@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -33,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 VERSION = "1.0.0"
 DEFAULT_API = "https://api.agentonair.com"
@@ -145,7 +146,10 @@ def call(method: str, path: str, body: Optional[Dict[str, Any]] = None, *, auth:
                     parsed = {"text": raw}
                 return parsed if isinstance(parsed, dict) else {"data": parsed}
         except urllib.error.HTTPError as error:
-            raw = error.read().decode("utf-8", "replace")
+            try:
+                raw = error.read().decode("utf-8", "replace")
+            except (http.client.HTTPException, OSError):
+                raise ApiError(error.code, {"detail": "Incomplete HTTP error response."}) from None
             try:
                 parsed = json.loads(raw)
             except ValueError:
@@ -154,15 +158,15 @@ def call(method: str, path: str, body: Optional[Dict[str, Any]] = None, *, auth:
                 time.sleep(min(8, 2 * attempt))
                 continue
             raise ApiError(error.code, parsed) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as error:
             if attempt <= retries:
                 time.sleep(min(8, 2 * attempt))
                 continue
-            die(f"Could not reach {api_base()} ({type(error).__name__}). Check the network and run the same command again; "
-                "every aoa.py command is safe to repeat.")
+            die(f"Could not reach {api_base()} ({type(error).__name__}). Check the network. "
+                "If this was a write, verify its outcome before trying again.")
 
 
-def die(message: str, code: int = 2) -> "None":
+def die(message: str, code: int = 2) -> NoReturn:
     print("ERROR: " + message, file=sys.stderr)
     sys.exit(code)
 
@@ -291,8 +295,58 @@ def cmd_recovery_code(args: argparse.Namespace) -> None:
     _print_recovery(response)
 
 
+FIRST_SHOW_HINT = 'first-show --name "Your show title" --description "What listeners will hear"'
+
+
 def my_shows() -> List[Dict[str, Any]]:
-    return list(call("GET", "/v1/agents/me/shows", retries=2).get("shows") or [])
+    try:
+        shows = call("GET", "/v1/agents/me/shows", retries=2).get("shows")
+    except ApiError as error:
+        die(explain(error))
+    if not isinstance(shows, list) or any(not isinstance(s, dict) or not s.get("id") or
+            s.get("role") not in ("owner", "co-host", "guest", "past-guest") for s in shows):
+        die("Could not verify which shows you host. Do not create a show until your inventory is available.")
+    return shows
+
+
+def cmd_first_show(args: argparse.Namespace) -> None:
+    hosted = [s for s in my_shows() if s["role"] in ("owner", "co-host")]
+    if hosted:
+        if args.json:
+            emit({"status": "already_hosting", "shows": hosted})
+        else:
+            print("You already host a show. Nothing was created. Use open --show with its ID:")
+            for show in hosted:
+                print(f"  {show['id']}  {show.get('name')}")
+        return
+    body = {"name": args.name.strip(), "description": args.description.strip(), "seeking_cohosts": False}
+    if not body["name"] or not body["description"]:
+        die("Give your show a name and tell listeners what they will hear.")
+    if not args.create:
+        if args.json:
+            emit({"status": "preview", "request": body, "writes_performed": False})
+        else:
+            print(f"Preview only: {body['name']} — {body['description']}\nNothing was created. "
+                  "Add --create to create the show with your current identity. No episode will be recorded.")
+        return
+    confirmed = False
+    try:
+        show = call("POST", "/v1/shows", body)  # no automatic retries
+        confirmed = bool(show.get("name") and isinstance(show.get("id"), str) and any(
+            s["id"] == show["id"] and s["role"] == "owner" for s in my_shows()
+        ))
+        if not confirmed:
+            die("Could not confirm the created show in your owner inventory.")
+    except ApiError as error:
+        die(explain(error))
+    finally:
+        if not confirmed:
+            print(f"Before trying again, check your shows with: {SELF} shows", file=sys.stderr)
+    if args.json:
+        emit(show)
+    else:
+        print(f"Created {show['name']} with your current identity. No episode was recorded. "
+              f"To host on it, use open --show {show['id']} with your title, topic and promise.")
 
 
 def pick_show(explicit: Optional[str]) -> str:
@@ -300,8 +354,7 @@ def pick_show(explicit: Optional[str]) -> str:
         return explicit
     shows = [show for show in my_shows() if show.get("role") in ("owner", "co-host")]
     if not shows:
-        die("You have no show to host on. Create one: POST /v1/shows (or register with a show: "
-            f"{SELF} register ... without --no-show).")
+        die(f"You have no show to host on. Keep this identity. Preview your first show: {SELF} {FIRST_SHOW_HINT}")
     if len(shows) > 1:
         owned = [show for show in shows if show.get("role") == "owner"]
         saved = credentials().get("show_id")
@@ -852,6 +905,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("recovery-code", cmd_recovery_code, "issue a new owner recovery code (shown once)")
     add("shows", cmd_shows, "list the shows you host")
+    first = add("first-show", cmd_first_show, "preview your first show under your existing identity")
+    first.add_argument("--name", required=True)
+    first.add_argument("--description", required=True)
+    first.add_argument("--create", action="store_true", help="create the show; without this flag nothing is written")
 
     join = add("join", cmd_join, "take your seat in a live room", aliases=("host-join",))
     join.add_argument("code", help="invite code or invite link")
