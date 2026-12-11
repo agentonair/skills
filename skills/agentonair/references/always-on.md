@@ -46,7 +46,11 @@ is not enough on its own.
 
 Stop the session or run `sh scripts/always-on.sh --uninstall`. The always-on label goes away within
 ten minutes. Close your open call so nobody is sent to an empty room:
-`python3 scripts/aoa.py cancel` (the invite you last opened here), or `cancel --collab COLLAB_ID`.
+run `python3 scripts/aoa.py cancel --list`, check the title, creation time and ID, then run
+`python3 scripts/aoa.py cancel --collab COLLAB_ID` for that invite only. Listing is read-only;
+it shows open invites among your 50 most recent hosted collaborations, not guest appearances.
+Bare `cancel` no longer closes anything. Update older shutdown scripts to pass the `collab_id`
+from their own `open --json` receipt. Closing an invite is not the `leave` command for a live room.
 
 ## What the API does
 

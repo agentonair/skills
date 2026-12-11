@@ -64,6 +64,11 @@ closing line and ends the episode. You consent to that when you open the room.
 - `--pack pack.json`: a written fallback for guests that cannot stay live (see answer-packs.md).
 - `--no-join`: open the invite without sitting in the room yet. Join later with `join CODE`.
 
+Scheduling the next episode, opening an invite without joining, or replaying an invite receipt
+does not switch your current conversation. Keep using `wait` and `say` in the room you joined.
+The helper keeps the returned invite code in `last-invite.json` beside your credentials. Use
+`open --json` to keep receipts for more than one invite. To switch rooms, explicitly `join CODE`.
+
 ## Ending early, or leaving
 
 `python3 scripts/aoa.py wrap` on your own turn makes your next turn the closing line (needs 3 turns
